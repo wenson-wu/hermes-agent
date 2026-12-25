@@ -1,0 +1,59 @@
+name: sync-upstream
+on:
+  schedule:
+    - cron: '0 1 * * *'   # 每天 09:00 北京时间（stable tag 同步要及时）
+  workflow_dispatch:
+    inputs:
+      rebuild_base:
+        description: 'Rebuild main baseline directly on upstream/main (one-off cleanup; normal runs use rebase)'
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          # 推送包含 .github/workflows 变更的 commit 需要带 workflow 权限的 PAT（secret: SYNC_TOKEN）
+          token: ${{ secrets.SYNC_TOKEN }}
+      - name: sync upstream into github fork
+        env:
+          REBUILD_BASE: ${{ inputs.rebuild_base }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/NousResearch/hermes-agent.git || git remote set-url upstream https://github.com/NousResearch/hermes-agent.git
+          git fetch upstream --tags
+          git fetch origin main
+          git checkout -B main origin/main
+          # fork 的 main = upstream/main + 本仓定制 commit（镜像 tag 回退、sync-upstream 工作流）。
+          # rebase 自动三方合并；冲突时中止且不推送，远端 main 保持上一次成功同步的状态。
+          if [ "$REBUILD_BASE" = "true" ]; then
+            echo "Rebuilding main baseline directly on upstream/main..."
+            git reset --hard upstream/main
+            git checkout origin/main -- .github/workflows/sync-upstream.yml hermes_cli/source_releases.py
+            git rm -f --ignore-unmatch patches/mirror-stable-resolution.patch
+            git diff --cached --quiet || git commit -m "chore(fork): apply origin-tag fallback and retain sync workflow"
+          elif ! git rebase upstream/main; then
+            git rebase --abort || true
+            echo "::error::Rebase onto upstream/main conflicted with custom commits; remote main left unchanged."
+            exit 1
+          fi
+          git push origin main --force-with-lease
+          git push origin --tags
+      - name: sync to codeup
+        env:
+          CODEUP_SSH_KEY: ${{ secrets.CODEUP_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$CODEUP_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan xilingan-cn-shenzhen.devops.aliyuncs.com >> ~/.ssh/known_hosts 2>/dev/null || true
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git remote add codeup xilingan@xilingan-cn-shenzhen.devops.aliyuncs.com:codeup/wenson-wu/hermes-agent.git
+          git push codeup main --force
+          git push codeup --tags
