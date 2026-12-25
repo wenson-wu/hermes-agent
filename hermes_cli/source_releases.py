@@ -359,6 +359,59 @@ def _release_pointer(channel: str) -> tuple[str | None, str | None]:
     return page.tags[0], None
 
 
+def _origin_is_github(git_cmd, cwd) -> bool:
+    """True when ``origin`` is a GitHub remote (mirror origins are not, and own their tags)."""
+    from hermes_cli.source_check import source_git_env
+    result = subprocess.run(
+        [*git_cmd, "config", "--get", "remote.origin.url"], cwd=cwd,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+        stdin=subprocess.DEVNULL, env=source_git_env(), check=False,
+    )
+    return bool(result.returncode == 0 and _GITHUB_ORIGIN.fullmatch(result.stdout.strip()))
+
+
+def _origin_tag_key(tag: str, channel: str):
+    m = re.match(r"^v(\d+)\.(\d+)\.(\d+)", tag)
+    if not m:
+        return ((-1, -1, -1), tag)
+    return (tuple(int(p) for p in m.groups()), tag[len(m.group(0)):])
+
+
+def _resolve_release_from_origin(channel: str, git_cmd, cwd) -> tuple[str, str]:
+    """origin-mirror fallback: newest well-formed release tag on origin, and the commit behind it.
+
+    Mirror origins must carry the official release tags (see source_repository);
+    when api.github.com is unreachable, trust that contract instead of leaving
+    the channel unresolvable.
+    """
+    from hermes_cli.source_check import remote_git_run
+    result = remote_git_run([*git_cmd, "ls-remote", "--tags", "origin"], cwd=cwd, timeout=60)
+    if result is None or result.returncode:
+        detail = (result.stderr or "").strip().splitlines() if result else []
+        raise ValueError(f"origin release tags unreadable: {detail[-1] if detail else 'timeout'}")
+    tags = []
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or parts[1].endswith("^{}"):
+            continue
+        tag = parts[1][len("refs/tags/"):] if parts[1].startswith("refs/tags/") else None
+        if tag and _valid_tag(tag, channel):
+            tags.append(tag)
+    if not tags:
+        raise ValueError(f"no well-formed {channel} release tags on origin")
+    tag = max(tags, key=lambda t: _origin_tag_key(t, channel))
+    ref = f"refs/tags/{tag}"
+    result = remote_git_run([*git_cmd, "ls-remote", "--tags", "origin", ref, ref + "^{}"], cwd=cwd, timeout=60)
+    if result is None or result.returncode:
+        raise ValueError(f"origin tag {tag} unreadable")
+    refs = dict((parts[1], parts[0]) for line in result.stdout.splitlines()
+                if len(parts := line.split()) == 2)
+    sha = refs.get(ref + "^{}", refs.get(ref))
+    if not (isinstance(sha, str) and _SHA.fullmatch(sha)):
+        raise ValueError(f"origin tag {tag} does not resolve to a commit")
+    return tag, sha
+
+
 def _resolve_release(channel: str, git_cmd=None, cwd=None, *, repository=None,
                      pointer: bool = True) -> tuple[str, str]:
     """``resolve_source_release`` that raises the failure instead of returning ``(None, None)``."""
@@ -366,19 +419,30 @@ def _resolve_release(channel: str, git_cmd=None, cwd=None, *, repository=None,
         raise ValueError(f"Not a release channel: {channel}")
     repository = repository or source_repository(git_cmd, cwd)
     base = f"https://api.github.com/repos/{repository}"
-    tag, pinned_sha = (_release_pointer(channel)
-                       if pointer and repository.lower() == OFFICIAL_REPOSITORY.lower() else (None, None))
-    if tag is None:
-        release = _published_fallback(channel, base)
-        tag = release["tag_name"]
-    else:
-        release = _json(f"{base}/releases/tags/{tag}")
-    if not _published(release, channel) or release["tag_name"] != tag:
-        raise ValueError(f"{tag} is not a published {channel} release")
-    commit = _json(f"{base}/commits/{tag}")
-    sha = commit.get("sha") if isinstance(commit, dict) else None
-    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
-        raise ValueError(f"No published commit for release {tag}")
+    mirror_origin = (git_cmd is not None
+                     and repository.lower() == OFFICIAL_REPOSITORY.lower()
+                     and not _origin_is_github(git_cmd, cwd))
+    try:
+        tag, pinned_sha = (_release_pointer(channel)
+                           if pointer and repository.lower() == OFFICIAL_REPOSITORY.lower() else (None, None))
+        if tag is None:
+            release = _published_fallback(channel, base)
+            tag = release["tag_name"]
+        else:
+            release = _json(f"{base}/releases/tags/{tag}")
+        if not _published(release, channel) or release["tag_name"] != tag:
+            raise ValueError(f"{tag} is not a published {channel} release")
+        commit = _json(f"{base}/commits/{tag}")
+        sha = commit.get("sha") if isinstance(commit, dict) else None
+        if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+            raise ValueError(f"No published commit for release {tag}")
+    except OSError as exc:
+        # A blocked api.github.com surfaces as URLError/TimeoutError (both OSError);
+        # GitHub answering (HTTPError) must stay fatal and never select a fallback build.
+        if not (mirror_origin and not isinstance(exc, urllib.error.HTTPError)):
+            raise
+        logger.warning("api.github.com unreachable; resolving %s from mirrored origin tags", channel)
+        return _resolve_release_from_origin(channel, git_cmd, cwd)
     if git_cmd is not None:
         ref = f"refs/tags/{tag}"
         result = _origin_tag_probe([*git_cmd, "ls-remote", "--tags", "origin", ref, ref + "^{}"], cwd)
